@@ -29,7 +29,7 @@ import {stringify as brilloutJsonStringify} from "@brillout/json-serializer/stri
 import type {Readable as Readable_fromNodePackage} from "node:stream";
 import type {Readable as Readable_fromReadableStreamPackage} from "readable-stream";
 import {CommunicationError, isCommunicationError} from "./CommunicationError";
-import busboy from "busboy";
+import Busboy from "@fastify/busboy";
 import {AsyncLocalStorage} from 'node:async_hooks'
 import {
     CookieSession, CookieSessionState,
@@ -772,7 +772,7 @@ export class ServerSession implements IServerSession {
                 }
 
                 // Collect params / metaParams,...:
-                const {methodArguments, metaParams, cleanupStreamsAfterRequest: c} = this.collectParamsFromRequest(remoteMethodName, req);
+                const {methodArguments, metaParams, cleanupStreamsAfterRequest: c} = await this.collectParamsFromRequest(remoteMethodName, req);
                 cleanupStreamsAfterRequest = c;
 
                 // Collect / pre-compute securityProperties:
@@ -1424,7 +1424,7 @@ export class ServerSession implements IServerSession {
      * @param methodName
      * @param req
      */
-    protected static collectParamsFromRequest(methodName: string, req: Request) {
+    protected static async collectParamsFromRequest(methodName: string, req: Request) {
         // Determine path tokens:
         const url = URL.parse(req.url);
         const relativePath =  req.path.replace(/^\//, ""); // Path, relative to baseurl, with leading / removed
@@ -1582,8 +1582,33 @@ export class ServerSession implements IServerSession {
                 convertAndAddParams(parsed.result, parsed.containsStringValuesOnly?"string":"json");
             }
             else if(contentType == "multipart/form-data") {
-                throw new CommunicationError("multipart/form-data file uploads not yet implemented")
-                //let bb = busboy({ headers: req.headers });
+                // Parse multipart/form-data using @fastify/busboy (a well-maintained, security-audited fork of busboy)
+                const parsedFields = await new Promise<Record<string, string | Buffer>>((resolve, reject) => {
+                    const fields: Record<string, string | Buffer> = {};
+                    const bb = Busboy({ headers: req.headers as { 'content-type': string } & Record<string, string | string[]> });
+
+                    bb.on("field", (fieldname: string, value: string) => {
+                        fields[fieldname] = value;
+                    });
+
+                    bb.on("file", (fieldname: string, stream: NodeJS.ReadableStream) => {
+                        const chunks: Buffer[] = [];
+                        stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+                        stream.on("end", () => {
+                            fields[fieldname] = Buffer.concat(chunks);
+                        });
+                        stream.on("error", reject);
+                    });
+
+                    bb.on("finish", () => resolve(fields));
+                    bb.on("error", reject);
+
+                    // Feed the already-buffered body into busboy
+                    const { Readable } = require("node:stream");
+                    const readable = Readable.from(req.body as Buffer);
+                    readable.pipe(bb);
+                });
+                convertAndAddParams(parsedFields, null);
             }
             else if(contentType == "application/octet-stream") { // Stream ?
                 convertAndAddParams([req.body], null); // Pass it to the Buffer parameter
